@@ -123,19 +123,41 @@ def parse_args() -> argparse.Namespace:
                         help="durée de mesure en secondes (défaut : 120)")
     parser.add_argument("--host", default="localhost", help="adresse du broker")
     parser.add_argument("--port", type=int, default=1883, help="port du broker")
+    parser.add_argument("--output", default="results/benchmark.csv",
+                        help="chemin du fichier CSV de sortie")
+    parser.add_argument("--nb-capteurs", type=int, help="nombre de capteurs de l'essai")
+    parser.add_argument("--essai", type=int, help="numéro de l'essai")
     args = parser.parse_args()
     if args.duration < 1:
         parser.error("--duration doit être au moins 1")
     return args
 
-def export_to_csv(rows: list[dict], filename="results/benchmark.csv"):
+def export_to_csv(
+    rows: list[dict],
+    filename="results/benchmark.csv",
+    nb_capteurs: int | None = None,
+    essai: int | None = None,
+):
     """Exporte les résultats dans un fichier CSV."""
-    os.makedirs("results", exist_ok=True) # Crée le dossier results s'il n'existe pas
+    output_directory = os.path.dirname(filename)
+    if output_directory:
+        os.makedirs(output_directory, exist_ok=True)
     
     with open(filename, mode='w', newline='', encoding='utf-8') as file:
-        writer = csv.DictWriter(file, fieldnames=["flux", "messages", "octets", "latence_moyenne_ms"])
+        fieldnames = ["flux", "messages", "octets", "latence_moyenne_ms"]
+        if nb_capteurs is not None:
+            fieldnames.append("nb_capteurs")
+        if essai is not None:
+            fieldnames.append("essai")
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
         writer.writeheader()
-        writer.writerows(rows)
+        for row in rows:
+            output_row = dict(row)
+            if nb_capteurs is not None:
+                output_row["nb_capteurs"] = nb_capteurs
+            if essai is not None:
+                output_row["essai"] = essai
+            writer.writerow(output_row)
     print(f"\n✅ Résultats exportés avec succès dans {filename}")
 
 def main() -> None:
@@ -159,7 +181,12 @@ def main() -> None:
     resultats = summarize()    
     print_report(summarize(), time.monotonic() - start)
      # On les exporte en CSV 
-    export_to_csv(resultats)
+    export_to_csv(
+        resultats,
+        args.output,
+        nb_capteurs=args.nb_capteurs,
+        essai=args.essai,
+    )
 
 
 

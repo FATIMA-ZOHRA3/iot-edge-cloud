@@ -1,108 +1,127 @@
 # Architecture
 
-## Vue d'ensemble : deux brokers, deux scénarios
+## Vue d'ensemble : un broker, deux traitements
 
+```mermaid
+flowchart LR
+    S["Simulateur"]
+    M[("Mosquitto<br/>broker MQTT unique")]
+    E["Edge<br/>filtre par capteur + alertes"]
+    C["Cloud<br/>moyenne glissante"]
+    I[("InfluxDB<br/>iot_results")]
+    G["Grafana"]
+    B["benchmark.py"]
+
+    S -- "iot/sensors/<id>" --> M
+    M -- "iot/sensors/#" --> E
+    M -- "iot/sensors/#" --> C
+    E -- "iot/edge/results" --> M
+    C -- "iot/cloud/results" --> M
+    E --> I
+    C --> I
+    I --> G
+    M -. "3 flux MQTT" .-> B
 ```
- RÉSEAU LOCAL (site)                               LIEN                 "CLOUD"
-┌──────────────────────────────────────┐          Edge -> Cloud   ┌──────────────────────────┐
-│ simulator ──► mosquitto-edge (1883)  │                          │ mosquitto-cloud (1884)   │
-│                    │                 │                          │        │                 │
-│                    ▼                 │   iot/uplink/raw  (A)    │        ▼                 │
-│                  edge  ──────────────┼─────────────────────────►│     cloud (délai         │
-│   décision locale  │   iot/uplink/edge (B)                      │     artificiel) ──►      │
-│   iot/edge/local ◄─┘                 │                          │     iot/cloud/results    │
-└──────────────────────────────────────┘                          └──────────────────────────┘
-```
 
-Chaque service tourne dans son **propre conteneur Docker**.
+Le simulateur publie les mesures sur un broker Mosquitto. Edge et Cloud s'abonnent au même topic générique et traitent chaque mesure indépendamment. Ils publient leurs résultats sur deux topics distincts et les écrivent dans InfluxDB. `benchmark.py` écoute le flux brut et les deux flux de résultats.
 
-| Scénario | `EDGE_MODE` | Ce que fait l'Edge | Ce que reçoit le Cloud |
-| --- | --- | --- | --- |
-| **A : cloud-only** (référence) | `forward` | rien, il relaie chaque mesure brute | toutes les mesures |
-| **B : edge-cloud** | `reduce` | décision locale immédiate + une moyenne pour `EDGE_BATCH` mesures | un flux réduit |
-
-On lance les mêmes capteurs dans chaque scénario et on compare : volume sur le lien,
-latence de bout en bout, comportement quand le Cloud est coupé.
+Les services sont orchestrés par [Docker Compose](../docker-compose.yml). Les descriptions des traitements se trouvent dans [edge/processor.py](../edge/processor.py), [cloud/consumer.py](../cloud/consumer.py) et [simulator/](../simulator/).
 
 ## Pourquoi cette architecture
 
-- **Deux brokers** : le lien Edge vers Cloud est un vrai point de passage, donc le
-  trafic qui le traverse (messages et octets) se mesure directement.
-- **Edge et Cloud séparés** : ils ne partagent ni boucle ni processus, donc les
-  mesures de latence et de bande passante sont crédibles.
-- **Edge = décision locale + réduction** : l'alerte locale ne dépend pas du Cloud, et
-  le Cloud reçoit moins de messages.
-- **Coupure du Cloud** : l'Edge continue ses décisions locales et garde les messages du
-  lien montant en mémoire (`UPLINK_BUFFER_MAX`), puis les envoie à la reconnexion.
-- **MQTT et Docker Compose** : services découplés, même environnement pour les deux
-  développeurs.
+- **Un broker partagé** : Edge et Cloud reçoivent les mêmes mesures brutes; le simulateur n'a pas à connaître les consommateurs.
+- **Deux services séparés** : Edge et Cloud ont chacun leur conteneur et leur logique de traitement. Le Cloud peut être arrêté sans arrêter l'Edge.
+- **Filtrage local** : Edge compte les mesures par capteur, conserve une mesure sur `EDGE_BATCH` pour chacun et transmet toutes les alertes qui dépassent `ALERT_THRESHOLD`.
+- **Traitement Cloud configurable** : par défaut, le Cloud traite les messages séquentiellement. `CLOUD_WORKERS` permet d'utiliser plusieurs travailleurs; un verrou protège chaque mise à jour des fenêtres glissantes.
+- **Mesure distincte du stockage** : le benchmark écoute MQTT; InfluxDB conserve les champs de résultats et Grafana les visualise.
 
 ## Contrat entre les services
 
-### Topics
+### Topics MQTT
 
-| Broker | Topic | Publié par | Lu par |
-| --- | --- | --- | --- |
-| local | `iot/sensors/<sensor_id>` | simulator | edge, benchmark |
-| local | `iot/edge/local` | edge (mode reduce) | benchmark |
-| cloud | `iot/uplink/raw` | edge (mode forward) | cloud, benchmark |
-| cloud | `iot/uplink/edge` | edge (mode reduce) | cloud, benchmark |
-| cloud | `iot/cloud/results` | cloud | InfluxDB (semaine 2), benchmark |
+| Topic | Publié par | Abonnés | Contenu |
+|-------|------------|---------|---------|
+| `iot/sensors/<id>` | Simulateur | Edge, Cloud, benchmark | Mesure brute d'un capteur |
+| `iot/edge/results` | Edge | benchmark | Mesure conservée et indicateur d'alerte |
+| `iot/cloud/results` | Cloud | benchmark | Moyenne glissante et informations de traitement |
 
-### Messages
+Edge et Cloud s'abonnent à `iot/sensors/#`. Les publications MQTT utilisent QoS 1.
 
-Mesure d'un capteur (UTC, ISO 8601) :
+### Contenu des messages JSON
 
-```json
-{"sensor_id": "sensor-01", "timestamp": "2026-11-04T20:10:00+00:00",
- "temperature": 23.4, "humidity": 59.04, "vibration": 1.234}
-```
+Dans les exemples ci-dessous, les chaînes entre chevrons sont des placeholders. Les champs `temperature`, `humidity`, `vibration`, `processing_ms` et `avg_temperature` sont des nombres; `is_alert` est un booléen et `window_size` un entier.
 
-Décision locale de l'Edge (`iot/edge/local`) :
+La mesure brute produite par [simulator/sensors.py](../simulator/sensors.py) contient :
 
 ```json
-{"sensor_id": "sensor-01", "timestamp": "...", "processed_timestamp": "...",
- "temperature": 31.2, "status": "ALERTE", "processing_ms": 0.05}
+{
+  "sensor_id": "<identifiant du capteur>",
+  "timestamp": "<horodatage UTC>",
+  "temperature": "<nombre>",
+  "humidity": "<nombre>",
+  "vibration": "<nombre>"
+}
 ```
 
-Flux réduit vers le Cloud (`iot/uplink/edge`) :
+Le résultat Edge contient les champs suivants :
 
 ```json
-{"sensor_id": "sensor-01", "source_timestamp": "...", "edge_timestamp": "...",
- "avg_temperature": 24.1, "window_size": 5}
+{
+  "scenario": "edge",
+  "sensor_id": "<identifiant du capteur>",
+  "source_timestamp": "<horodatage source>",
+  "processed_timestamp": "<horodatage de traitement>",
+  "temperature": "<température>",
+  "is_alert": "<booléen>",
+  "processing_ms": "<durée en millisecondes>"
+}
 ```
 
-Résultat du Cloud (`iot/cloud/results`) :
+Le résultat Cloud contient les champs suivants :
 
 ```json
-{"scenario": "edge-cloud", "sensor_id": "sensor-01", "source_timestamp": "...",
- "processed_timestamp": "...", "avg_temperature": 24.1, "window_size": 5,
- "processing_ms": 200.4}
+{
+  "scenario": "cloud",
+  "sensor_id": "<identifiant du capteur>",
+  "source_timestamp": "<horodatage source>",
+  "processed_timestamp": "<horodatage de traitement>",
+  "avg_temperature": "<moyenne de la fenêtre>",
+  "window_size": "<nombre de valeurs dans la fenêtre>",
+  "processing_ms": "<durée en millisecondes>"
+}
 ```
 
-### InfluxDB (semaine 2)
+`processing_ms` est le temps de traitement interne. Côté Cloud, il ne comprend pas l'attente éventuelle dans la file avant qu'un travailleur prenne le message.
 
-Version 2.x. Tags : `scenario` (`cloud-only` ou `edge-cloud`) et `sensor_id`.
-Champs : `avg_temperature`, `processing_ms`, `window_size`.
+### InfluxDB
+
+Les deux services écrivent dans la mesure `iot_results`, dans le bucket `iot`. Les tags communs sont `scenario` (`edge` ou `cloud`) et `sensor_id`.
+
+| Service | Champs écrits |
+|---------|---------------|
+| Edge | `temperature`, `is_alert`, `processing_ms` |
+| Cloud | `temperature` (valeur de `avg_temperature` dans le JSON), `processing_ms` |
+
+`window_size` et `avg_temperature` ne sont pas des champs InfluxDB. Les écritures sont mises en lots; à l'arrêt propre, les services ferment l'API d'écriture pour vider le tampon.
 
 ## Ce que mesure `benchmark.py`
 
-| Flux | Où | Ce qu'il montre |
-| --- | --- | --- |
-| `sensors` | broker local | volume brut produit par les capteurs |
-| `edge_local` | broker local | latence de la décision locale |
-| `uplink` | broker Cloud | trafic sur le lien Edge vers Cloud (bande passante) |
-| `cloud_results` | broker Cloud | latence de bout en bout jusqu'au résultat Cloud |
+Le benchmark s'abonne à trois flux MQTT :
 
-## Limites à citer dans le rapport
+| Nom du flux | Topic | Mesures |
+|-------------|-------|---------|
+| `capteurs` | `iot/sensors/#` | nombre de messages, octets reçus et latence moyenne |
+| `cloud` | `iot/cloud/results` | nombre de résultats, octets reçus et latence moyenne |
+| `edge` | `iot/edge/results` | nombre de résultats, octets reçus et latence moyenne |
 
-- Le délai du Cloud (`CLOUD_DELAY_SECONDS`, 0,2 s par défaut) est **artificiel**.
-- Les deux brokers tournent sur la même machine : le lien Edge vers Cloud n'a ni
-  latence ni perte réelles.
-- Les capteurs sont simulés (valeurs tirées au hasard).
-- Les messages mis en attente pendant une coupure sont gardés en mémoire : ils sont
-  perdus si le service Edge s'arrête.
-- Mosquitto est ouvert (connexions anonymes) : essais en local uniquement.
-- Le service Cloud traite un message à la fois : avec un délai de 0,2 s il sature
-  vers 5 messages par seconde. Dans le scénario A avec beaucoup de capteurs, la
-  latence monte : c'est un résultat à observer et à discuter, pas une erreur.
+La latence de bout en bout est calculée entre l'horodatage de la mesure source et l'heure de réception du message par le benchmark. Pour les résultats, le code utilise `source_timestamp`; pour les mesures brutes, il utilise `timestamp`. Cette mesure n'est pas le champ `processing_ms`.
+
+## Limites
+
+- La simulation se déroule sur une seule machine et utilise un seul broker. Le délai Cloud configuré à `0,2 s` est artificiel; il ne représente pas un réseau distant.
+- Le simulateur publie les capteurs les uns à la suite des autres, sans pause entre deux capteurs, puis attend l'intervalle suivant. Les mesures arrivent donc par rafales.
+- Avec `CLOUD_WORKERS` supérieur à un, le verrou protège les fenêtres glissantes, mais l'ordre de traitement de deux messages du même capteur n'est pas garanti.
+- Les écritures InfluxDB sont différées par le tampon, selon `INFLUX_BATCH_SIZE` et `INFLUX_FLUSH_MS`.
+- `coupure.py` arrête le conteneur Cloud, attend, puis le redémarre; il ne met pas les messages en tampon et ne vérifie pas leur rattrapage.
+
+L'ancienne description mentionnait deux brokers, `EDGE_MODE`, les scénarios A/B, les topics `iot/uplink/*` et `iot/edge/local`, ainsi que `UPLINK_BUFFER_MAX`. Aucun de ces éléments n'existe dans le code actuel; ils ont été retirés de cette architecture.

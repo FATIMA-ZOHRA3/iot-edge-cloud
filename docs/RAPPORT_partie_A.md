@@ -43,7 +43,7 @@ Trois raisons motivent cette étude :
 | H1 | L'Edge répond plus vite que le Cloud | latence moyenne (ms) |
 | H2 | L'Edge produit moins de messages et d'octets | nombre de messages, octets |
 | H3 | L'Edge continue de fonctionner quand le Cloud est coupé | résultats écrits pendant une coupure |
-| H4 | Le comportement reste correct quand le nombre de capteurs augmente | essais avec 1, 5 et 10 capteurs |
+| H4 | Le comportement reste correct quand le nombre de capteurs augmente | essais avec 1, 5, 10 et 20 capteurs |
 
 ### 2.4 Limites du périmètre
 
@@ -136,7 +136,7 @@ InfluxDB 2.x est une base de données conçue pour les **séries temporelles** :
 
 Pour que le Cloud se comporte comme un service distant, le service applique un **délai artificiel de 0,2 s** à chaque mesure (`time.sleep`). **Ce délai est une hypothèse de simulation, pas une mesure réelle**, et il doit être rappelé à chaque présentation de résultats.
 
-Il a une conséquence qu'il faut garder en tête : le service traite un message à la fois, donc il ne peut pas dépasser environ 5 messages par seconde. Au-delà, les messages font la queue et la latence augmente. Un vrai Cloud traiterait plusieurs messages en parallèle.
+Par défaut (`CLOUD_WORKERS=1`), le service traite un message à la fois, donc il ne peut pas dépasser environ 5 messages par seconde. Au-delà, les messages font la queue et la latence augmente. Le traitement peut être parallélisé en configurant `CLOUD_WORKERS` à une valeur supérieure à 1; un verrou protège les fenêtres glissantes, mais l'ordre de deux messages d'un même capteur n'est alors pas garanti.
 
 ### 4.6 La stratégie de filtrage de l'Edge
 
@@ -162,9 +162,9 @@ Ce choix garde l'information importante (les dépassements) tout en réduisant l
 | Développement | Python + paho-mqtt | code court et lisible | pas optimisé pour de fortes charges |
 | Stockage | InfluxDB 2.x | séries temporelles, tags | une seule instance |
 | Visualisation | Grafana | courbes en temps réel | — |
-| Simulation du Cloud | délai de 0,2 s | représente un lien distant | artificiel, traitement séquentiel |
+| Simulation du Cloud | délai de 0,2 s | représente un lien distant | artificiel, séquentiel par défaut; parallélisable avec `CLOUD_WORKERS` |
 | Réduction des données | 1 mesure sur 5 + alerte | garde l'essentiel | perte d'information entre deux échantillons |
 
 ---
 
-*Les résultats chiffrés (latence, volume, comportement lors de la coupure, essais à 1, 5 et 10 capteurs) sont présentés et discutés dans la partie B.*
+*Les résultats chiffrés (latence, volume, comportement lors de la coupure, essais à 1, 5, 10 et 20 capteurs) sont présentés et discutés dans la partie B.*

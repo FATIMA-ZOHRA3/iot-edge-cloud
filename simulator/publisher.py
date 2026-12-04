@@ -18,9 +18,22 @@ INTERVAL = args.interval if args.interval is not None else float(os.getenv("INTE
 # Configuration MQTT
 BROKER = os.getenv("MQTT_HOST", "mosquitto")
 PORT = int(os.getenv("MQTT_PORT", 1883))
+RETRY_SECONDS = 2
+
+
+def connect_with_retry(client: mqtt.Client) -> None:
+    """Réessaie tant que le broker n'est pas joignable."""
+    while True:
+        try:
+            client.connect(BROKER, PORT, keepalive=60)
+            return
+        except OSError as err:
+            print(f"Broker indisponible ({err}), nouvel essai dans {RETRY_SECONDS} s...")
+            time.sleep(RETRY_SECONDS)
+
 
 client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="simulator-publisher")
-client.connect(BROKER, PORT, 60)
+connect_with_retry(client)
 client.loop_start()
 
 ids = sensor_ids(N_SENSORS)
